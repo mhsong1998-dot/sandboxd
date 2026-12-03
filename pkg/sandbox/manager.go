@@ -332,6 +332,17 @@ func (m *Manager) housekeeping() {
 			if err := sb.Status.UpdateSync(func(status Status) (Status, error) {
 				return UpdateStatusByState(cstates[id], status), nil
 			}); err != nil {
+				// Cleanup can unlink a temporary status file between the root
+				// check and rename. Only an absent root or this retired object
+				// makes ENOENT benign; live-object and other I/O errors remain fatal.
+				if errors.Is(err, os.ErrNotExist) {
+					if sb.retiring.Load() {
+						continue
+					}
+					if _, statErr := os.Stat(sb.PATH); errors.Is(statErr, os.ErrNotExist) {
+						continue
+					}
+				}
 				ready = false
 				logrus.Errorf("update sandbox %s status failed: %v", id, err)
 			}
@@ -870,6 +881,11 @@ func (m *Manager) CleanSandboxRoot(id string) {
 	if err != nil {
 		logrus.Warnf("refuse to clean sandbox %q: %v", id, err)
 		return
+	}
+	// Publish retirement before unlinking children, including rollback paths
+	// that clean directly without Manager.Delete. New objects start unretired.
+	if sb, ok := m.sandboxes.Get(id); ok && sb != nil {
+		sb.retiring.Store(true)
 	}
 	if err := os.RemoveAll(sandboxRoot); err != nil {
 		// Try again

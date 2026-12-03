@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"strings"
+	"sync/atomic"
 	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
@@ -33,6 +34,8 @@ type Sandbox struct {
 	// PATH is the path to the sandbox's data. Under this path, there is a config.json and metadata.pb file.
 	Spec *spec.Spec
 	PATH string
+	// Retirement belongs to this object, not its reusable ID or directory path.
+	retiring atomic.Bool
 }
 
 type EventType string
