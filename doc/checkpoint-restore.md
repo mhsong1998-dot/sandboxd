@@ -79,6 +79,20 @@ A restored init can exit before the restore RPC returns. Sandboxd submits a gues
 
 When sandboxd runs as a systemd system service, the observer joins a transient scope in the service’s slice before Restore can resume the target. The observer attaches itself through the local system manager after runsc has placed the workload in its cgroup. A service restart with `KillMode=control-group` can therefore clean up daemon children while the observer retains the sentry status. The scope is released when the observer exits. Sandboxd asks the local system manager which unit owns the observer. The service needs permission to start a transient scope in its slice. A scope setup failure fails the restore and triggers target cleanup.
 
+## Runtime-managed mount changes
+
+Runtime mount mutations and `Start`, `Checkpoint`, and `Delete` are serialized per sandbox. Checkpoint output paths are reserved before waiting for an in-flight start or mount operation, and the reservation is retained through cleanup. Different sandboxes still run independently when their output paths do not overlap.
+
+Before sending a mount mutation, sandboxd durably records one intent in the sandbox's `mount-operation.json`. After the runtime confirms the result, sandboxd atomically replaces `config.json`, publishes a detached in-memory specification, and removes the intent. File updates and parent-directory changes are synchronized using the backing filesystem's synchronization contract. No power-loss or storage-replication guarantee beyond that contract is implied.
+
+A deadline or lost connection is not a rejection. The runtime may still apply the original request after the client has stopped waiting. A subsequent `GetMounts`, mount mutation, or checkpoint reconciles a pending intent against the live runtime. Observing the requested result is sufficient to commit it. Observing the old state after an unknown outcome is insufficient to clear or replay the intent: the old request could execute later. In that case further mutations and checkpoint return `FailedPrecondition`; callers can query again or explicitly delete the sandbox. A confirmed runtime refusal, such as a busy unmount, is recorded durably so a later query failure or daemon restart does not lose that fact. Reconciliation does not resubmit mutations.
+
+Ordinary sandbox deletion remains available for a pending operation. A sandboxd process restart can reload its last committed specification and reconcile the persisted intent on the next operation. Stopping sandboxd normally deletes its sandboxes; process-crash recovery is a different lifecycle. Callers must not concurrently bypass sandboxd through direct runsc mount controls or change the image contents in place.
+
+The runsc saved configuration must track successful dynamic mounts and unmounts, and each EROFS filesystem must have a stable restore resource identity. Adding a mount only to the target restore request cannot change the filesystem graph inside an existing checkpoint. Start restoration still uses `StartRequest.checkpoint_info` and the current effective `mounts`; no separate upgrade-restore RPC is introduced. Preserve initial process configuration required by strict runtime validation separately from the executable actually running in the saved process state.
+
+A completed unmount does not release images referenced by older checkpoints. Callers retain those images independently of the current sandbox's mount configuration. This API does not choose a historical image retention or distribution policy.
+
 ## Runsc filestore checkpoints
 
 Runsc normally serializes application memory and writable-layer pages into its checkpoint files. Set the node-owned `[plugin.runtime.runsc] checkpoint_mode = "reflink"` to capture writable filestores with the matching gVisor bundle's `FICLONE` support instead. An unset mode or `"full"` preserves page serialization; unknown modes fail runtime initialization. This setting does not change the meaning of `snapshot_type`, which runsc ignores, or enable dirty-page incremental application-memory checkpoints.

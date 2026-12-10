@@ -108,14 +108,17 @@ type sandboxService struct {
 
 	fsMgr *fsManager
 
-	ready                             atomic.Bool
-	recoveryReady                     atomic.Bool
-	rebootGate                        *rebootGate
-	deleteGroup                       singleflight.Group
-	runtimeDeleteTimeout              time.Duration
-	aclRecoveryMu                     contextlock.RWMutex
-	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
-	aclSandboxLocks                   keyedlock.Locks
+	ready                atomic.Bool
+	recoveryReady        atomic.Bool
+	rebootGate           *rebootGate
+	deleteGroup          singleflight.Group
+	runtimeDeleteTimeout time.Duration
+	aclRecoveryMu        contextlock.RWMutex
+	aclStartingOwners    sync.Map // string -> struct{}; mutations share aclRecoveryMu
+	aclSandboxLocks      keyedlock.Locks
+	// mutationLocks excludes lifecycle changes while runtime mount state and
+	// its persisted specification are being committed.
+	mutationLocks                     keyedlock.Locks
 	runscACLRecoveryPending           atomic.Bool
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
@@ -465,6 +468,11 @@ func (h *sandboxService) deleteSandboxAttempt(ctx context.Context, sandboxID str
 		resultCh := h.deleteGroup.DoChan(sandboxID, func() (interface{}, error) {
 			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), budget)
 			defer cancelCleanup()
+			release, lockErr := h.mutationLocks.Acquire(cleanupCtx, sandboxID)
+			if lockErr != nil {
+				return false, lockErr
+			}
+			defer release()
 
 			if expected != nil {
 				current, err := h.sandboxManager.Get(sandboxID)
@@ -1637,6 +1645,12 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}, errord.ToGRPC(err)
 	}
 	startReq.SandboxID = sandboxID
+	releaseMutation, lockErr := h.mutationLocks.Acquire(ctx, sandboxID)
+	if lockErr != nil {
+		h.sandboxManager.ReleaseID(sandboxID)
+		return nil, errord.ToGRPC(lockErr)
+	}
+	defer releaseMutation()
 	owner, managedRelease, claimErr := h.claimManagedSandbox(ctx, sandboxID, startReq.Labels[managedCollectionLabel])
 	managedOwnerRelease = managedRelease
 	err = claimErr

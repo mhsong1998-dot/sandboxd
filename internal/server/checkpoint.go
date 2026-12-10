@@ -63,6 +63,20 @@ func (h *sandboxService) Checkpoint(
 		)
 	}
 
+	// Reserve the output even while Start has not published the sandbox yet.
+	// A request waiting for its lifecycle lock still owns its output path.
+	if err := h.beginCheckpoint(request.ID, request.CheckpointDir); err != nil {
+		return nil, errord.ToGRPC(err)
+	}
+	defer h.finishCheckpoint(request.ID)
+	releaseMutation, err := h.mutationLocks.Acquire(ctx, request.ID)
+	if err != nil {
+		return nil, errord.ToGRPC(err)
+	}
+	defer releaseMutation()
+	if err := h.reconcilePendingMount(ctx, request.ID); err != nil {
+		return nil, errord.ToGRPC(err)
+	}
 	sandbox, err := h.sandboxManager.Get(request.ID)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -94,15 +108,6 @@ func (h *sandboxService) Checkpoint(
 			sandbox.Metadata.RuntimeHandler,
 		)
 	}
-	reservedDirectory := ""
-	if sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
-		reservedDirectory = request.CheckpointDir
-	}
-	if err := h.beginCheckpoint(request.ID, reservedDirectory); err != nil {
-		return nil, errord.ToGRPC(err)
-	}
-	defer h.finishCheckpoint(request.ID)
-
 	directory, err := prepareCheckpointOutputDirectory(request.CheckpointDir)
 	if err != nil {
 		return nil, errord.ToGRPC(err)
@@ -359,7 +364,7 @@ func checkpointGuestMemoryResources(
 	return resources
 }
 
-// Reserve the sandbox and, for runsc, its output path before directory preparation.
+// Reserve the sandbox and its output path before directory preparation.
 // Keep the reservation through failure cleanup, which owns everything written
 // into that directory. Disjoint checkpoints do not hold this mutex while running.
 func (h *sandboxService) beginCheckpoint(id, directory string) error {

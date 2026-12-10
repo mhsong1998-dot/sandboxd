@@ -41,6 +41,9 @@ const (
 	SandboxService_Stats_FullMethodName                 = "/runtime.v1.SandboxService/Stats"
 	SandboxService_ListAvailableRuntimes_FullMethodName = "/runtime.v1.SandboxService/ListAvailableRuntimes"
 	SandboxService_SetNetworkPolicy_FullMethodName      = "/runtime.v1.SandboxService/SetNetworkPolicy"
+	SandboxService_Mount_FullMethodName                 = "/runtime.v1.SandboxService/Mount"
+	SandboxService_Unmount_FullMethodName               = "/runtime.v1.SandboxService/Unmount"
+	SandboxService_GetMounts_FullMethodName             = "/runtime.v1.SandboxService/GetMounts"
 )
 
 // SandboxServiceClient is the client API for SandboxService service.
@@ -65,6 +68,17 @@ type SandboxServiceClient interface {
 	ListAvailableRuntimes(ctx context.Context, in *ListAvailableRuntimesRequest, opts ...grpc.CallOption) (*ListAvailableRuntimesResponse, error)
 	// SetNetworkPolicy atomically replaces the network policy of a running sandbox.
 	SetNetworkPolicy(ctx context.Context, in *SetNetworkPolicyRequest, opts ...grpc.CallOption) (*SetNetworkPolicyResponse, error)
+	// Mount attaches a filesystem to an existing running sandbox. Support is
+	// runtime-specific; the first implementation accepts caller-owned local,
+	// read-only EROFS images at existing target directories.
+	Mount(ctx context.Context, in *MountRequest, opts ...grpc.CallOption) (*MountResponse, error)
+	// Unmount performs an ordinary unmount. Busy filesystems remain attached;
+	// this operation never requests lazy or forced unmounting.
+	Unmount(ctx context.Context, in *UnmountRequest, opts ...grpc.CallOption) (*UnmountResponse, error)
+	// GetMounts reads the runtime-managed mount configuration and reconciles a
+	// previous mount operation whose result was not confirmed. It does not list
+	// arbitrary mounts created by processes in their own mount namespaces.
+	GetMounts(ctx context.Context, in *GetMountsRequest, opts ...grpc.CallOption) (*GetMountsResponse, error)
 }
 
 type sandboxServiceClient struct {
@@ -155,6 +169,36 @@ func (c *sandboxServiceClient) SetNetworkPolicy(ctx context.Context, in *SetNetw
 	return out, nil
 }
 
+func (c *sandboxServiceClient) Mount(ctx context.Context, in *MountRequest, opts ...grpc.CallOption) (*MountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MountResponse)
+	err := c.cc.Invoke(ctx, SandboxService_Mount_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxServiceClient) Unmount(ctx context.Context, in *UnmountRequest, opts ...grpc.CallOption) (*UnmountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnmountResponse)
+	err := c.cc.Invoke(ctx, SandboxService_Unmount_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxServiceClient) GetMounts(ctx context.Context, in *GetMountsRequest, opts ...grpc.CallOption) (*GetMountsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetMountsResponse)
+	err := c.cc.Invoke(ctx, SandboxService_GetMounts_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SandboxServiceServer is the server API for SandboxService service.
 // All implementations must embed UnimplementedSandboxServiceServer
 // for forward compatibility.
@@ -177,6 +221,17 @@ type SandboxServiceServer interface {
 	ListAvailableRuntimes(context.Context, *ListAvailableRuntimesRequest) (*ListAvailableRuntimesResponse, error)
 	// SetNetworkPolicy atomically replaces the network policy of a running sandbox.
 	SetNetworkPolicy(context.Context, *SetNetworkPolicyRequest) (*SetNetworkPolicyResponse, error)
+	// Mount attaches a filesystem to an existing running sandbox. Support is
+	// runtime-specific; the first implementation accepts caller-owned local,
+	// read-only EROFS images at existing target directories.
+	Mount(context.Context, *MountRequest) (*MountResponse, error)
+	// Unmount performs an ordinary unmount. Busy filesystems remain attached;
+	// this operation never requests lazy or forced unmounting.
+	Unmount(context.Context, *UnmountRequest) (*UnmountResponse, error)
+	// GetMounts reads the runtime-managed mount configuration and reconciles a
+	// previous mount operation whose result was not confirmed. It does not list
+	// arbitrary mounts created by processes in their own mount namespaces.
+	GetMounts(context.Context, *GetMountsRequest) (*GetMountsResponse, error)
 	mustEmbedUnimplementedSandboxServiceServer()
 }
 
@@ -210,6 +265,15 @@ func (UnimplementedSandboxServiceServer) ListAvailableRuntimes(context.Context, 
 }
 func (UnimplementedSandboxServiceServer) SetNetworkPolicy(context.Context, *SetNetworkPolicyRequest) (*SetNetworkPolicyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetNetworkPolicy not implemented")
+}
+func (UnimplementedSandboxServiceServer) Mount(context.Context, *MountRequest) (*MountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Mount not implemented")
+}
+func (UnimplementedSandboxServiceServer) Unmount(context.Context, *UnmountRequest) (*UnmountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Unmount not implemented")
+}
+func (UnimplementedSandboxServiceServer) GetMounts(context.Context, *GetMountsRequest) (*GetMountsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetMounts not implemented")
 }
 func (UnimplementedSandboxServiceServer) mustEmbedUnimplementedSandboxServiceServer() {}
 func (UnimplementedSandboxServiceServer) testEmbeddedByValue()                        {}
@@ -376,6 +440,60 @@ func _SandboxService_SetNetworkPolicy_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SandboxService_Mount_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MountRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxServiceServer).Mount(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxService_Mount_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxServiceServer).Mount(ctx, req.(*MountRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxService_Unmount_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnmountRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxServiceServer).Unmount(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxService_Unmount_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxServiceServer).Unmount(ctx, req.(*UnmountRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxService_GetMounts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetMountsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxServiceServer).GetMounts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxService_GetMounts_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxServiceServer).GetMounts(ctx, req.(*GetMountsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SandboxService_ServiceDesc is the grpc.ServiceDesc for SandboxService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -414,6 +532,18 @@ var SandboxService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SetNetworkPolicy",
 			Handler:    _SandboxService_SetNetworkPolicy_Handler,
+		},
+		{
+			MethodName: "Mount",
+			Handler:    _SandboxService_Mount_Handler,
+		},
+		{
+			MethodName: "Unmount",
+			Handler:    _SandboxService_Unmount_Handler,
+		},
+		{
+			MethodName: "GetMounts",
+			Handler:    _SandboxService_GetMounts_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

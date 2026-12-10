@@ -271,6 +271,18 @@ The private ext4 image, including native writable mount data, remains in the
 filestore across sandboxd restart so the handler can recover the running VMM.
 It is cleaned by normal or idempotent sandbox deletion.
 
+### Runtime-managed mounts
+
+`SandboxService.Mount`, `Unmount`, and `GetMounts` operate on a running sandbox through an optional runtime capability. They do not replace `StartRequest.mounts` for initial setup. The runsc implementation requires a live Sentry exposing the checkpoint-safe `containerManager.Mounts`, `Mount`, and `Unmount` control methods. The installed binary alone is not a capability proof: an already running Sentry may be older. An unsupported backend or live Sentry returns `Unimplemented` before a mutation is sent. The pinned release is not changed by this API addition; deploy a separately qualified matching runtime bundle to enable it.
+
+`MountRequest` contains `sandbox_id` and the existing `Mount` message. The initial implementation accepts only `type: "erofs"`, a canonical absolute `host_path` naming a regular local image, an existing canonical absolute non-root `target`, and empty options or exactly `["ro"]`. Empty options normalize to `["ro"]`. Symlinks as the source's final component, writable options, S3/OCI sources, and replacement of an occupied target are rejected. Creating the target directory inside a running sandbox remains the caller's responsibility. The source is opened read-only and its descriptor is donated through the runtime control socket; its bytes are not copied into the sandbox root filesystem.
+
+`UnmountRequest` contains `sandbox_id` and `target`. It requests an ordinary unmount, with no force or lazy-detach mode. A busy target remains attached. Repeating an identical mount succeeds without another mutation; a different mount at an occupied target returns `AlreadyExists`. Repeating an already completed unmount succeeds.
+
+`GetMounts` returns the live runtime-managed OCI mount configuration. It does not enumerate arbitrary guest-created mounts or private mount namespaces, and it does not infer live state from the bundle's `config.json`. `List` remains a lifecycle/status query; use `GetMounts` when a mount result needs confirmation. Other runtime handlers need not implement the optional capability.
+
+The local image remains caller-owned and must remain immutable and available while a running instance or checkpoint references it. Unmount and sandbox deletion release runtime references but never delete the caller's image. These APIs do not introduce an image catalog, remote distribution, upgrade workflow, or guest-agent protocol.
+
 ### Runtime inventory failures and readiness
 
 Periodic runtime inventories run concurrently with independent ten-second budgets. A failed or timed-out inventory closes admission and removes only that runtime class from `ListAvailableRuntimes`; existing sandbox metadata and status remain intact. A later successful inventory reopens the class. Delete and cleanup operations remain available during degradation. A handler that ignores cancellation cannot accumulate overlapping inventory calls across passes.

@@ -46,6 +46,21 @@ type CheckpointHandler interface {
 	Restore(context.Context, StartConfig) error
 }
 
+// DynamicMountHandler is an optional capability for changing a running
+// sandbox's runtime-managed OCI mounts. Mounts returns that configuration,
+// including startup mounts, rather than arbitrary mounts created by the guest.
+// Callers serialize mutations with checkpoint, restore, and deletion and own
+// publication of the effective mount configuration after a runtime operation.
+// Unsupported runtimes or live runtime versions return errord.ErrNotImplemented.
+type DynamicMountHandler interface {
+	// Mount accepts a resolved, caller-owned source. The initial implementation
+	// supports read-only regular EROFS images and an existing guest destination.
+	Mount(context.Context, string, Mount) error
+	// Unmount performs an ordinary unmount, preserving busy mounts.
+	Unmount(context.Context, string, string) error
+	Mounts(context.Context, string) ([]Mount, error)
+}
+
 // CheckpointRestoreCapabilities describes the optional application-facing
 // handoff interface exposed inside a restored sandbox. Empty paths mean the
 // runtime supports transparent checkpoint/restore without application help.

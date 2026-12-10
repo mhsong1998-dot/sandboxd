@@ -36,6 +36,39 @@ service SandboxService {
   rpc ListAvailableRuntimes(ListAvailableRuntimesRequest) returns (ListAvailableRuntimesResponse) {}
   // SetNetworkPolicy atomically replaces the network policy of a running sandbox.
   rpc SetNetworkPolicy(SetNetworkPolicyRequest) returns (SetNetworkPolicyResponse) {}
+  // Mount attaches a filesystem to an existing running sandbox. Support is
+  // runtime-specific; the first implementation accepts caller-owned local,
+  // read-only EROFS images at existing target directories.
+  rpc Mount(MountRequest) returns (MountResponse) {}
+  // Unmount performs an ordinary unmount. Busy filesystems remain attached;
+  // this operation never requests lazy or forced unmounting.
+  rpc Unmount(UnmountRequest) returns (UnmountResponse) {}
+  // GetMounts reads the runtime-managed mount configuration and reconciles a
+  // previous mount operation whose result was not confirmed. It does not list
+  // arbitrary mounts created by processes in their own mount namespaces.
+  rpc GetMounts(GetMountsRequest) returns (GetMountsResponse) {}
+}
+
+message MountRequest {
+  string sandbox_id = 1;
+  Mount mount = 2;
+}
+
+message MountResponse {}
+
+message UnmountRequest {
+  string sandbox_id = 1;
+  string target = 2;
+}
+
+message UnmountResponse {}
+
+message GetMountsRequest {
+  string sandbox_id = 1;
+}
+
+message GetMountsResponse {
+  repeated Mount mounts = 1;
 }
 
 // NetworkPolicyAction is the action selected by a network policy rule.
