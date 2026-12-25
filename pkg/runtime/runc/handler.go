@@ -350,6 +350,16 @@ func (r *Handler) waitStarted(ctx context.Context, bundlePath string) error {
 	}
 }
 
+// StopForImageMountLoss signals the container without removing the shim exit
+// record or releasing the writable layer. Wait observes the actual exit.
+func (r *Handler) StopForImageMountLoss(ctx context.Context, sandboxID string) error {
+	err := r.client.Kill(ctx, sandboxID, "KILL", true)
+	if IsNotRunning(err) || IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
 func (r *Handler) Delete(ctx context.Context, sandboxID string) error {
 	cleanupCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(ctx),

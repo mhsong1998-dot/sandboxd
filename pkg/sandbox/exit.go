@@ -127,6 +127,28 @@ func (m *Manager) monitorExit(ctx context.Context, sb *Sandbox, n *exitNotifier,
 	}
 }
 
+// StopForImageMountLoss records the failure durably before signaling the
+// runtime. The ordinary exit monitor remains responsible for publishing Exited.
+func (m *Manager) StopForImageMountLoss(ctx context.Context, sb *Sandbox, stop func() error) error {
+	id := sb.Metadata.ID
+	unlock, err := m.statusLocks.Acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, ok := m.sandboxes.Get(id)
+	if !ok || current != sb || sb.Status == nil || sb.Status.Get().hasExitResult() {
+		return nil
+	}
+	if err := sb.Status.UpdateSync(func(s Status) (Status, error) {
+		s.ImageMountLost = true
+		return s, nil
+	}); err != nil {
+		return err
+	}
+	return stop()
+}
+
 func (m *Manager) SetExit(id string, exitCode int32, finishAt string, oomKilled bool) error {
 	return m.setExit(context.Background(), id, nil, svc.Exit{ExitCode: int(exitCode)}, finishAt, oomKilled)
 }

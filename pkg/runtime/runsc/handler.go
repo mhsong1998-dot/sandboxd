@@ -65,6 +65,7 @@ type runscClient interface {
 	Checkpoint(context.Context, string, string, bool, bool) error
 	Restore(context.Context, StartArgs, string) error
 	Wait(context.Context, string) (int, error)
+	killForMountLoss(context.Context, string) error
 	Delete(context.Context, string, bool) error
 	ListJSON(context.Context) ([]byte, error)
 }
@@ -400,6 +401,10 @@ func (r *Handler) resolveRootOverlay(limitBytes uint64) (string, string, error) 
 		size = strconv.FormatUint(limitBytes, 10)
 	}
 	return RootFileOverlay(r.filestoreDir, size), size, nil
+}
+
+func (r *Handler) StopForImageMountLoss(ctx context.Context, sandboxID string) error {
+	return r.runsc.killForMountLoss(ctx, sandboxID)
 }
 
 func (r *Handler) Delete(ctx context.Context, sandboxID string) error {

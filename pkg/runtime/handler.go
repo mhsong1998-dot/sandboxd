@@ -23,6 +23,12 @@ import (
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 )
 
+// ImageMountLossStopper terminates an attempt while preserving the state
+// needed by Wait and the ordinary cleanup path.
+type ImageMountLossStopper interface {
+	StopForImageMountLoss(context.Context, string) error
+}
+
 // Handler is the lifecycle boundary implemented by sandbox runtimes.
 type Handler interface {
 	Start(context.Context, StartConfig) error

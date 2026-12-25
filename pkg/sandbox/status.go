@@ -78,7 +78,8 @@ type Status struct {
 	ExitCode int32
 	// OOMKilled records a host cgroup OOM for this lease, including when the
 	// kernel selected a worker while sandbox init was still alive.
-	OOMKilled bool `json:"oom_killed,omitempty"`
+	OOMKilled      bool `json:"oom_killed,omitempty"`
+	ImageMountLost bool `json:"image_mount_lost,omitempty"`
 	// ExitSource distinguishes a monitor result from a stopped inventory entry
 	// without an exit code. Legacy checkpoints have no source.
 	ExitSource svc.ExitSource `json:"exit_source,omitempty"`
@@ -96,6 +97,7 @@ func (s Status) Equal(other Status) bool {
 	if s.Pid != other.Pid || s.StartedAt != other.StartedAt ||
 		s.FinishedAt != other.FinishedAt || s.ExitCode != other.ExitCode ||
 		s.OOMKilled != other.OOMKilled || s.ExitSource != other.ExitSource ||
+		s.ImageMountLost != other.ImageMountLost ||
 		s.Unknown != other.Unknown {
 		return false
 	}
@@ -129,6 +131,9 @@ func (s Status) ExitReason() runtime.SandboxExitReason {
 	if s.hasExitResult() {
 		if s.OOMKilled {
 			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED
+		}
+		if s.ImageMountLost {
+			return runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED
 		}
 		switch s.ExitSource {
 		case svc.ExitFromProcess:

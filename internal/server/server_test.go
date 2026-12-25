@@ -33,8 +33,10 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/firecrackerproto"
+	"github.com/inclusionAI/sandboxd/internal/langrtmanager"
 	"github.com/inclusionAI/sandboxd/pkg/cgroupmanager"
 	"github.com/inclusionAI/sandboxd/pkg/errord"
+	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	"github.com/inclusionAI/sandboxd/pkg/resourcemanager"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
@@ -259,6 +261,7 @@ func TestWaitAndListExitReason(t *testing.T) {
 		{name: "exit-137", reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_EXITED, header: "exited"},
 		{name: "oom", oom: true, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
 		{name: "runtime-stop", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08T00:00:42Z","ExitCode":137,"exit_source":"runtime_stopped"}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, header: "runtime_stopped", message: "sandbox runtime stopped before reporting the workload exit status"},
+		{name: "image-mount-lost", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08T00:00:42Z","ExitCode":137,"exit_source":"monitor","image_mount_lost":true}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, header: "image_mount_lost", message: "sandbox root image mount was disconnected"},
 		{name: "legacy-oom", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC m=+1.5","ExitCode":137,"oom_killed":true}`, reason: runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED, header: "oom_killed", message: legacyMessage},
 		{name: "legacy-unclassified", legacyStatus: `{"Version":"v1","FinishedAt":"2026-05-08 00:00:42 +0000 UTC","ExitCode":137}`},
 	} {
@@ -1648,5 +1651,103 @@ func TestFailedXPUStartCleanupPreservesReplacement(t *testing.T) {
 			require.ErrorIs(t, err, errord.ErrAlreadyExists)
 			require.NoError(t, s.deleteSandbox(context.Background(), id))
 		})
+	}
+}
+
+type imageMountLossHandler struct {
+	svc.FakeRuntimeHandler
+	exit map[string]chan struct{}
+}
+
+func (h *imageMountLossHandler) Wait(ctx context.Context, id string) (svc.Exit, error) {
+	select {
+	case <-ctx.Done():
+		return svc.Exit{}, ctx.Err()
+	case <-h.exit[id]:
+		return svc.Exit{ExitCode: 137, ExitedAt: time.Now()}, nil
+	}
+}
+
+func (h *imageMountLossHandler) StopForImageMountLoss(ctx context.Context, id string) error {
+	select {
+	case <-h.exit[id]:
+	default:
+		close(h.exit[id])
+	}
+	return nil
+}
+
+type fixedRootMount struct {
+	langrtmanager.ImageMounter
+	path string
+}
+
+func (m fixedRootMount) Mount(context.Context, langrtmanager.RootfsConfig) (string, []string, *imageconfig.Process, error) {
+	return m.path, nil, nil, nil
+}
+
+func TestLostNydusRootStopsOnlyCapturedAttempts(t *testing.T) {
+	handlers := map[string]svc.Handler{}
+	shared := &imageMountLossHandler{exit: map[string]chan struct{}{}}
+	for _, name := range []string{config.RuntimeNameRunc, config.RuntimeNameRunsc, config.RuntimeNameKata} {
+		handlers[name] = shared
+	}
+	service := newTestService(t, handlers)
+	t.Cleanup(service.sandboxManager.Stop)
+	for kind := range handlers {
+		shared.exit["old-"+kind] = make(chan struct{})
+	}
+	for _, id := range []string{"other-image", "local-path", "replacement"} {
+		shared.exit[id] = make(chan struct{})
+	}
+	publish := func(id, kind, mount string, source runtime.RootfsSrcType) {
+		storeRunningSandbox(t, service, id, kind)
+		sb, err := service.sandboxManager.Get(id)
+		require.NoError(t, err)
+		require.NoError(t, sb.Status.UpdateSync(func(s sandbox.Status) (sandbox.Status, error) {
+			s.StartedAt = time.Now().Format(time.RFC3339Nano)
+			s.ExitCode = -1
+			return s, nil
+		}))
+		root, err := langrtmanager.NewRootFS(langrtmanager.RootfsConfig{SrcType: source}, fixedRootMount{path: mount}, nil)
+		require.NoError(t, err)
+		service.fsMgr.sandboxRootfs[id] = &langrtmanager.LanguageRuntime{RootFS: root}
+		service.sandboxManager.ReceiveEvent(sandbox.Event{Type: sandbox.EventTypeCreate, MetaData: sb.Metadata})
+	}
+	const oldMount = "/images/shared"
+	publish("old-runc", config.RuntimeNameRunc, oldMount, runtime.RootfsSrcType_IMAGE)
+	publish("old-runsc", config.RuntimeNameRunsc, oldMount, runtime.RootfsSrcType_IMAGE)
+	publish("old-kata", config.RuntimeNameKata, oldMount, runtime.RootfsSrcType_IMAGE)
+	affectedIDs := []string{"old-runc", "old-runsc"}
+	publish("other-image", config.RuntimeNameRunc, "/images/other", runtime.RootfsSrcType_IMAGE)
+	publish("local-path", config.RuntimeNameRunc, oldMount, runtime.RootfsSrcType_LOCAL)
+
+	targets := service.nydusRootUsers(oldMount)
+	require.Len(t, targets, len(affectedIDs))
+	// The same path is now ready again. Delayed termination must only use
+	// the original snapshot, even if another sandbox is already running.
+	publish("replacement", config.RuntimeNameRunsc, oldMount, runtime.RootfsSrcType_IMAGE)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, target := range targets {
+		require.NoError(t, service.stopSandboxAfterImageMountLoss(ctx, target))
+	}
+	for _, id := range affectedIDs {
+		wait, err := service.Wait(ctx, &runtime.WaitRequest{ID: id})
+		require.NoError(t, err)
+		require.EqualValues(t, 137, wait.ExitCode)
+		require.Equal(t, runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED, wait.ExitReason)
+		require.Equal(t, "sandbox root image mount was disconnected", wait.Message)
+		list, err := service.List(ctx, &runtime.ListSandboxesRequest{ID: id})
+		require.NoError(t, err)
+		require.Len(t, list.Sandboxes, 1)
+		require.Equal(t, runtime.SandboxState_SANDBOX_STATE_EXITED, list.Sandboxes[0].State)
+		require.Equal(t, wait.ExitReason, list.Sandboxes[0].ExitReason)
+	}
+	for _, id := range []string{"old-kata", "other-image", "local-path", "replacement"} {
+		list, err := service.List(ctx, &runtime.ListSandboxesRequest{ID: id})
+		require.NoError(t, err)
+		require.Len(t, list.Sandboxes, 1)
+		require.Equal(t, runtime.SandboxState_SANDBOX_STATE_RUNNING, list.Sandboxes[0].State)
 	}
 }

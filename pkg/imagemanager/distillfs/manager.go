@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -57,6 +58,8 @@ func (opts *DaemonCreateOpt) overwriteOSSConfig() bool {
 }
 
 type Manager interface {
+	AcquireNydusRoot(context.Context, string) (func(), error)
+	SetNydusMountLossHandler(func(string))
 	CreateDaemon(opts *DaemonCreateOpt) error
 	GetDaemon(id string) *Daemon
 	HasRunningDaemon(id string) bool
@@ -88,7 +91,8 @@ type manager struct {
 	// recovered tracks daemons loaded from disk and whether restored sandbox
 	// filesystem state still references them. A nil map means reconciliation
 	// has completed.
-	recovered map[string]bool
+	recovered             map[string]bool
+	nydusMountLossHandler atomic.Pointer[func(string)]
 }
 
 // NydusClient interface for fetching Nydus images and extracting bootstrap.
@@ -230,7 +234,7 @@ func (mgr *manager) loadExistedDaemons() error {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		d := &Daemon{ctx: mgr.ctx, binPath: mgr.binPath, cgroupCtrl: mgr.cgroupCtrl, chunkDBSize: mgr.chunkDBSize}
+		d := &Daemon{ctx: mgr.ctx, binPath: mgr.binPath, cgroupCtrl: mgr.cgroupCtrl, chunkDBSize: mgr.chunkDBSize, beforeRemount: mgr.notifyNydusMountLoss}
 		metaFilePath := filepath.Join(daemonConfigDir, entry.Name())
 		if err = d.LoadExisted(metaFilePath); err != nil {
 			logrus.Errorf("failed to load daemon from meta file %s: %v", metaFilePath, err)
@@ -453,11 +457,12 @@ func (mgr *manager) setupOSSDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 // setupNydusDaemon creates a daemon for Nydus source type
 func (mgr *manager) setupNydusDaemon(opts *DaemonCreateOpt) (*Daemon, error) {
 	d := &Daemon{
-		chunkDBSize: mgr.chunkDBSize,
-		ctx:         mgr.ctx,
-		config:      &BackendConfig{},
-		nydusClient: mgr.nydusClient,
-		cgroupCtrl:  mgr.cgroupCtrl,
+		chunkDBSize:   mgr.chunkDBSize,
+		ctx:           mgr.ctx,
+		config:        &BackendConfig{},
+		nydusClient:   mgr.nydusClient,
+		cgroupCtrl:    mgr.cgroupCtrl,
+		beforeRemount: mgr.notifyNydusMountLoss,
 	}
 	d.meta.Name = opts.Name
 	d.meta.ID = opts.ID
@@ -575,6 +580,53 @@ func (mgr *manager) HasRunningDaemon(id string) bool {
 	return d != nil && d.getState() == DaemonStateRunning && d.IsAlive()
 }
 
+// AcquireNydusRoot prevents replacement until the caller registers its
+// sandbox. Non-Nydus roots don't need a lease.
+func (mgr *manager) AcquireNydusRoot(ctx context.Context, path string) (func(), error) {
+	d := mgr.findNydusRoot(path)
+	if d == nil {
+		return func() {}, nil
+	}
+	unlock, err := d.acquireReadyRoot(ctx)
+	if err != nil || unlock != nil {
+		return unlock, err
+	}
+	// A cached root can reach here without calling the image mounter.
+	if err := d.MountContext(ctx); err != nil {
+		return nil, err
+	}
+	unlock, err = d.acquireReadyRoot(ctx)
+	if err == nil && unlock == nil {
+		err = fmt.Errorf("Nydus root %s disconnected during acquisition", path)
+	}
+	return unlock, err
+}
+
+func (mgr *manager) findNydusRoot(path string) *Daemon {
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	// Default image-manager mounts use the daemon ID as the basename.
+	if d := mgr.daemons[filepath.Base(path)]; d != nil && d.meta.SourceType == "nydus" && d.MountPoint() == path {
+		return d
+	}
+	for _, d := range mgr.daemons {
+		if d.meta.SourceType == "nydus" && d.MountPoint() == path {
+			return d
+		}
+	}
+	return nil
+}
+
+func (mgr *manager) SetNydusMountLossHandler(handler func(string)) {
+	mgr.nydusMountLossHandler.Store(&handler)
+}
+
+func (mgr *manager) notifyNydusMountLoss(path string) {
+	if handler := mgr.nydusMountLossHandler.Load(); handler != nil && *handler != nil {
+		(*handler)(path)
+	}
+}
+
 func (mgr *manager) GetDaemon(id string) *Daemon {
 	mgr.mu.RLock()
 	defer mgr.mu.RUnlock()
@@ -648,7 +700,7 @@ func (mgr *manager) gcDaemons() {
 	// First pass: collect daemons stuck after mount timeout.
 	var failedDaemons []*Daemon
 	for _, d := range mgr.daemons {
-		if d.mountFailed.Load() {
+		if d.mountFailed.Load() && !d.keepNydusMount() {
 			failedDaemons = append(failedDaemons, d)
 		}
 	}
@@ -668,7 +720,7 @@ func (mgr *manager) gcDaemons() {
 
 		// Re-check and clean up: only delete daemons still marked as failed.
 		for _, d := range failedDaemons {
-			if !d.mountFailed.Load() {
+			if mgr.daemons[d.meta.ID] != d || !d.mountFailed.Load() || d.keepNydusMount() {
 				continue
 			}
 			logrus.WithFields(d.daemonLogFields()).Info("gc: cleaning daemon with failed mount")
@@ -680,7 +732,7 @@ func (mgr *manager) gcDaemons() {
 	// Second pass: normal expiry-based GC.
 	nrToDelete := 4
 	for _, d := range mgr.daemons {
-		if d.IsAlive() || time.Now().UnixNano() < d.expiredAt {
+		if d.keepNydusMount() || d.IsAlive() || time.Now().UnixNano() < d.expiredAt {
 			continue
 		}
 		logrus.WithFields(d.daemonLogFields()).Info("delete daemon")
@@ -725,7 +777,7 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 
 	for _, d := range mgr.daemons {
 		// Only collect inactive daemons (not alive)
-		if !d.IsAlive() {
+		if !d.keepNydusMount() && !d.IsAlive() {
 			inactiveDaemons = append(inactiveDaemons, daemonWithExpiry{
 				daemon:    d,
 				expiredAt: d.expiredAt,
@@ -747,6 +799,9 @@ func (mgr *manager) gcDaemonsByDiskPressure() {
 	cleaned := 0
 	for _, item := range inactiveDaemons {
 		d := item.daemon
+		if d.keepNydusMount() {
+			continue
+		}
 		logrus.WithFields(d.daemonLogFields()).WithField("expired_at", d.expiredAt).Info("cleaning up inactive daemon due to disk pressure")
 
 		mgr.cleanupDaemonResources(d)
@@ -815,6 +870,9 @@ func (mgr *manager) CleanupDaemon(daemonID string) error {
 	if state != DaemonStateStopped {
 		return fmt.Errorf("daemon %s is not stopped (state=%d), unmount it first", daemonID, state)
 	}
+	if d.keepNydusMount() {
+		return fmt.Errorf("Nydus daemon %s is still referenced", daemonID)
+	}
 
 	mgr.cleanupDaemonResources(d)
 	delete(mgr.daemons, d.meta.ID)
@@ -824,11 +882,13 @@ func (mgr *manager) CleanupDaemon(daemonID string) error {
 	return nil
 }
 
-// SetDaemonReferenced updates whether restored sandbox filesystem state uses a
-// daemon loaded during this restart.
+// SetDaemonReferenced pins Nydus mounts until the image owner releases them.
 func (mgr *manager) SetDaemonReferenced(daemonID string, referenced bool) {
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
+	if daemon := mgr.daemons[daemonID]; daemon != nil {
+		daemon.referenced.Store(referenced)
+	}
 	if _, ok := mgr.recovered[daemonID]; ok {
 		mgr.recovered[daemonID] = referenced
 	}

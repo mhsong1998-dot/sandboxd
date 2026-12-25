@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -818,6 +819,57 @@ func TestDaemon_Mount_RemountDeadProcess(t *testing.T) {
 	// Final state depends on mount failure, but it shouldn't be Running
 	if mock.getState() == DaemonStateRunning {
 		t.Error("State should not be Running after failed mount")
+	}
+}
+
+func TestNydusReplacementWaitsForSandboxRegistration(t *testing.T) {
+	d := newMockDaemon(t.TempDir()).Daemon
+	d.meta.SourceType = "nydus"
+	d.setState(DaemonStateRunning)
+	var alive atomic.Bool
+	alive.Store(true)
+	d.isAliveFunc = alive.Load
+	mgr := &manager{daemons: map[string]*Daemon{d.meta.ID: d}}
+	d.beforeRemount = mgr.notifyNydusMountLoss
+	calls := 0
+	mgr.SetNydusMountLossHandler(func(path string) {
+		if path != d.MountPoint() {
+			t.Errorf("got mount path %q, want %q", path, d.MountPoint())
+		}
+		calls++
+	})
+
+	release, err := mgr.AcquireNydusRoot(t.Context(), d.MountPoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { release() }()
+	healthyCtx, cancelHealthy := context.WithTimeout(t.Context(), time.Second)
+	err = d.MountContext(healthyCtx)
+	cancelHealthy()
+	if err != nil {
+		t.Fatalf("healthy mount reuse must share the Start read lease: %v", err)
+	}
+	alive.Store(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	err = d.MountContext(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+		t.Fatalf("mount replaced while a Start held the root: error=%v callbacks=%d", err, calls)
+	}
+	release()
+	release = func() {}
+
+	_, err = mgr.AcquireNydusRoot(t.Context(), d.MountPoint())
+	if err == nil || calls != 1 || d.getState() != DaemonStateStopped {
+		t.Fatalf("cached Start did not stop its old users before replacement: error=%v callbacks=%d state=%v",
+			err, calls, d.getState())
+	}
+	if err := d.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("explicit unmount invoked the failure callback: %d", calls)
 	}
 }
 

@@ -122,6 +122,7 @@ type sandboxService struct {
 	checkpointMu                      sync.Mutex
 	checkpointing                     map[string]string
 	stopGuestPull                     func()
+	stopImageMountLossWorker          func()
 	cleanupCancel                     chan struct{}
 	cleanupWait                       sync.WaitGroup
 	restoreAdmissionMu                sync.Mutex
@@ -690,6 +691,7 @@ func (h *sandboxService) Run() error {
 	if err := h.startGuestPull(); err != nil {
 		return err
 	}
+	h.stopImageMountLossWorker = h.startImageMountLossWorker()
 	h.recoveryReady.Store(true)
 	// Manager.Start is the blocking event loop. Launch deferred cleanup first.
 	h.startDeferredCleanup()
@@ -700,6 +702,9 @@ func (h *sandboxService) Run() error {
 func (h *sandboxService) Shutdown() {
 	h.ready.Store(false)
 	h.recoveryReady.Store(false)
+	if h.stopImageMountLossWorker != nil {
+		h.stopImageMountLossWorker()
+	}
 	if h.stopGuestPull != nil {
 		h.stopGuestPull()
 	}
@@ -1788,6 +1793,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	var preparedFilesystem *preparedFS
 	var preparedResources *preparedStartResources
 	var sandboxFiles *preparedSandboxFiles
+	var releaseNydusRoot func()
 	var filesystemCommitted bool
 	var runtimeStarted bool
 	var xpuRuntimeAttempted bool
@@ -1799,6 +1805,9 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 
 	defer func() {
 		if startSucceeded {
+			if releaseNydusRoot != nil {
+				releaseNydusRoot()
+			}
 			return
 		}
 		var rollbackErr error
@@ -1824,6 +1833,11 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 					logrus.Warnf("rollback runtime for sandbox %s: %v", sandboxID, err)
 				}
 			}
+		}
+		// Retained attempts must be visible before remount snapshots the old
+		// root. Network and filesystem cleanup can run after releasing it.
+		if releaseNydusRoot != nil {
+			releaseNydusRoot()
 		}
 		if rollbackErr != nil {
 			if _, err := h.sandboxManager.Get(sandboxID); err != nil {
@@ -2060,6 +2074,22 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		xpuRuntimeAttempted = true
 	}
+	if h.imageMod != nil && handlesNydusRootLoss(startReq.Runtime) && startReq.GetRootfs().GetType() == runtime.RootfsSrcType_IMAGE {
+		// Pin the Nydus mount from runtime start through EventTypeCreate. A
+		// remount must see every sandbox that could have opened the old
+		// root, including a concurrent Start that has not registered yet.
+		// Filesystem and resource preparation above do not need the lock.
+		release, err := h.imageMod.AcquireNydusRoot(ctx, runtimeRootfs)
+		if err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else {
+				err = errors.Join(errord.ErrUnavailable, err)
+			}
+			return nil, startFailure(ctx, "image mount", err)
+		}
+		releaseNydusRoot = release
+	}
 	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
@@ -2149,6 +2179,10 @@ func (h *sandboxService) Wait(ctx context.Context, request *runtime.WaitRequest)
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_RUNTIME_STOPPED:
 		reason = "runtime_stopped"
 		resp.Message = "sandbox runtime stopped before reporting the workload exit status"
+		if s.ImageMountLost {
+			reason = "image_mount_lost"
+			resp.Message = "sandbox root image mount was disconnected"
+		}
 	case runtime.SandboxExitReason_SANDBOX_EXIT_REASON_OOM_KILLED:
 		reason = "oom_killed"
 		resp.Message = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"

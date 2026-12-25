@@ -32,6 +32,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 
+	"github.com/inclusionAI/sandboxd/internal/contextlock"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imgcgroup"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/registryauth"
@@ -210,7 +211,7 @@ type DaemonInfo struct {
 
 type Daemon struct {
 	chunkDBSize string // Node configuration, also injected when recovering saved daemons.
-	mu          sync.Mutex
+	mu          contextlock.RWMutex
 	ctx         context.Context
 	meta        DaemonMeta
 	binPath     string
@@ -226,6 +227,9 @@ type Daemon struct {
 
 	// watcherActive indicates if watcher goroutine is active
 	watcherActive atomic.Bool
+	referenced    atomic.Bool
+	// Called under mu before replacing a failed, previously ready Nydus mount.
+	beforeRemount func(string)
 
 	// userStopped indicates the daemon was explicitly unmounted by user/API call.
 	// When set, automatic remount is suppressed.
@@ -450,11 +454,12 @@ func (d *Daemon) watch(stopChan chan struct{}, kickStop *Stopper) {
 	defer func() {
 		ticker.Stop()
 		logrus.WithFields(d.daemonLogFields()).Info("daemon exited")
-		close(stopChan)
+		remount := d.shouldRemount()
 		// Set watcherActive to false before remount
 		// remount will call startWatch() which sets it back to true
 		d.watcherActive.Store(false)
-		if d.shouldRemount() {
+		close(stopChan)
+		if remount {
 			go d.remount()
 		}
 	}()
@@ -483,7 +488,6 @@ func (d *Daemon) remount() {
 		return
 	}
 	logrus.WithFields(d.daemonLogFields()).Info("try remount daemon")
-	os.Remove(d.meta.PidFilePath)
 	if err := d.mount(false); err != nil {
 		logrus.WithFields(d.daemonLogFields()).WithError(err).Error("failed to remount daemon")
 	}
@@ -560,6 +564,17 @@ func (d *Daemon) MountContext(ctx context.Context) error {
 	return d.mountContext(ctx, true)
 }
 
+func (d *Daemon) acquireReadyRoot(ctx context.Context) (func(), error) {
+	if err := d.mu.RLockContext(ctx); err != nil {
+		return nil, err
+	}
+	if d.getState() == DaemonStateRunning && d.IsAlive() {
+		return d.mu.RUnlock, nil
+	}
+	d.mu.RUnlock()
+	return nil, nil
+}
+
 // mount is the internal mount implementation.
 // When userInitiated is true (explicit Mount call), userStopped is cleared to re-enable auto-remount.
 // When userInitiated is false (auto-remount), userStopped is checked under lock and mount is
@@ -573,12 +588,27 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	if err := parent.Err(); err != nil {
 		return err
 	}
+	// Reusing a live root must not queue behind Starts that already hold
+	// a read lease. Take the write lock only if the mount may change.
+	if userInitiated && d.meta.SourceType == "nydus" {
+		release, err := d.acquireReadyRoot(parent)
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			d.mountFailed.Store(false)
+			release()
+			return nil
+		}
+	}
 	// Start timing operation
 	timing, _ := StartTimedOperation(parent, "daemon.Mount", d.meta.ID)
 	defer timing.End()
 	logrus.WithFields(d.daemonLogFields()).Info("daemon mount path started")
 
-	d.mu.Lock()
+	if err := d.mu.LockContext(parent); err != nil {
+		return err
+	}
 	defer d.mu.Unlock()
 	if err := parent.Err(); err != nil {
 		return err
@@ -588,12 +618,13 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 	// GC's unmountForGC checks this flag under d.mu, so they serialize correctly.
 	d.mountFailed.Store(false)
 
+	wasStopped := d.userStopped.Load()
 	if userInitiated {
 		// Clear userStopped flag: explicit Mount() re-enables auto-remount
 		d.userStopped.Store(false)
 	} else {
 		// Auto-remount: recheck under lock to close the race with Unmount()
-		if d.userStopped.Load() {
+		if wasStopped {
 			logrus.WithFields(d.daemonLogFields()).Info("skip mount: daemon was explicitly unmounted")
 			return fmt.Errorf("daemon %s was explicitly unmounted, skip auto-remount", d.meta.ID)
 		}
@@ -609,12 +640,27 @@ func (d *Daemon) mountContext(parent context.Context, userInitiated bool) error 
 		return nil
 	}
 
+	if !isAlive && d.watcherActive.Load() {
+		d.kickStop.Close()
+		select {
+		case <-d.stopChan:
+		case <-parent.Done():
+			return parent.Err()
+		}
+	}
+
 	// One bounded owner covers bootstrap, launcher and readiness. No background
 	// operation may outlive an unsuccessful acquire and mount after GC sees failure.
 	ctx, cancel := context.WithTimeout(parent, daemonMountTimeout)
 	defer cancel()
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
+	if !isAlive && state == DaemonStateRunning && !wasStopped &&
+		d.meta.SourceType == "nydus" && d.beforeRemount != nil {
+		// Snapshot old users under the write lock before any new root can
+		// be opened at this path. Waiting for their exits is asynchronous.
+		d.beforeRemount(d.MountPoint())
+	}
 	d.setState(DaemonStateMounting)
 	done := make(chan struct{})
 	go func() { defer close(done); d.startDaemonProcessContext(ctx) }()
@@ -797,6 +843,9 @@ func (d *Daemon) initializeDaemon(ctx context.Context, timing *TimedOperation) e
 		}
 	}
 
+	if err := os.Remove(d.meta.PidFilePath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear stale daemon PID file: %w", err)
+	}
 	// Stage 1: Clean mount point
 	if err := ctx.Err(); err != nil {
 		return err
@@ -870,6 +919,9 @@ func isMountPoint(path string) (bool, error) {
 		if os.IsNotExist(err) {
 			return false, nil
 		}
+		if errors.Is(err, unix.ENOTCONN) {
+			return true, nil
+		}
 		return false, fmt.Errorf("failed to stat path %s: %w", path, err)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -930,12 +982,16 @@ func (d *Daemon) Unmount() error {
 func (d *Daemon) unmountForGC() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.mountFailed.Load() {
+	if !d.mountFailed.Load() || d.keepNydusMount() {
 		logrus.WithFields(d.daemonLogFields()).Info("gc: abort unmount, new mount cleared mountFailed")
 		return false
 	}
 	d.unmountLocked()
 	return true
+}
+
+func (d *Daemon) keepNydusMount() bool {
+	return d.meta.SourceType == "nydus" && (d.referenced.Load() || d.getState() != DaemonStateStopped)
 }
 
 // unmountLocked performs the actual unmount. Caller must hold d.mu.

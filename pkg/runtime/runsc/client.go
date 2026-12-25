@@ -815,6 +815,21 @@ func decodeWaitStatus(raw *uint32) (int, error) {
 	}
 }
 
+func (c *Client) killForMountLoss(ctx context.Context, id string) error {
+	args := append(c.globalArgs(), "kill", "--all", id, "KILL")
+	cmd := exec.CommandContext(ctx, c.Binary, args...)
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !isRunscNotFound(out) {
+			return fmt.Errorf("kill runsc sandbox %s: %w: %s", id, err, outputSnippet(out))
+		}
+	}
+	return nil
+}
+
 // Delete delegates to runsc delete because that path is upstream's host-side
 // cleanup boundary and calls Container.Destroy() internally.
 func (c *Client) Delete(ctx context.Context, id string, force bool) error {

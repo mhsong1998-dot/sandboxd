@@ -209,9 +209,10 @@ func (successfulRunscClient) Checkpoint(context.Context, string, string, bool, b
 func (successfulRunscClient) Restore(context.Context, StartArgs, string) error {
 	return nil
 }
-func (successfulRunscClient) Wait(context.Context, string) (int, error)  { return 0, nil }
-func (successfulRunscClient) Delete(context.Context, string, bool) error { return nil }
-func (successfulRunscClient) ListJSON(context.Context) ([]byte, error)   { return []byte("[]"), nil }
+func (successfulRunscClient) Wait(context.Context, string) (int, error)      { return 0, nil }
+func (successfulRunscClient) killForMountLoss(context.Context, string) error { return nil }
+func (successfulRunscClient) Delete(context.Context, string, bool) error     { return nil }
+func (successfulRunscClient) ListJSON(context.Context) ([]byte, error)       { return []byte("[]"), nil }
 
 func TestRunscHandlerResolvesWritableLayerOverlay(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "sandboxd", "root")
