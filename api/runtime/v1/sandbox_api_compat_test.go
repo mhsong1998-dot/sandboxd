@@ -36,11 +36,10 @@ func TestV010WireContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(wire)
-	// Rolled for optional StartRequest.process_user (24), SandboxStatus.process_user
-	// (16) and ProcessUser; existing field numbers and omitted defaults are unchanged.
-	// RuntimeInfo field 5 remains reserved after reverting OCI mount reporting.
+	// Rolled for CheckpointRequest.filesystem_dir (7), CheckpointInfo.filesystem_dir
+	// (2), and RuntimeInfo.supports_filesystem_checkpoint (8).
 	// Recompute after any proto change: run this test, copy the got hash.
-	const want = "0f3b77b47cf482e7c5c2c219cee1df8d974a27ac11cd99ccd833d97ca002ef29"
+	const want = "cdf8426c56c29ff727135cf2698e64367073bf58218f0d31a6ec3d13e973c0bf"
 	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Fatalf("sandbox API descriptor hash = %s, want %s", got, want)
 	}

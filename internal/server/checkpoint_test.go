@@ -28,6 +28,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -36,6 +37,7 @@ type checkpointTestHandler struct {
 	*svc.FakeRuntimeHandler
 
 	mu           sync.Mutex
+	filesystem   bool
 	checkpointFn func(context.Context, svc.CheckpointConfig) error
 	restoreFn    func(context.Context, svc.StartConfig) error
 	checkpoints  []svc.CheckpointConfig
@@ -47,6 +49,10 @@ type checkpointTestHandler struct {
 
 func newCheckpointTestHandler() *checkpointTestHandler {
 	return &checkpointTestHandler{FakeRuntimeHandler: svc.NewFakeRuntimeHandler()}
+}
+
+func (h *checkpointTestHandler) CheckpointRestoreCapabilities() svc.CheckpointRestoreCapabilities {
+	return svc.CheckpointRestoreCapabilities{FilesystemCheckpoint: h.filesystem}
 }
 
 func (h *checkpointTestHandler) Start(ctx context.Context, config svc.StartConfig) error {
@@ -356,4 +362,72 @@ func TestStartSandboxRuntimeRejectsUnsupportedRestore(t *testing.T) {
 		CheckpointDir: "/checkpoints/one",
 	})
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+func TestFilesystemCheckpointRejectsUnsupportedRuntime(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	storeRunningSandbox(t, service, "sbox-fs-unsupported", "runsc")
+	directory := filepath.Join(t.TempDir(), "filesystem")
+
+	request := &runtime.CheckpointRequest{
+		ID: "sbox-fs-unsupported", TimeoutSeconds: 5, FilesystemDir: directory,
+	}
+	_, err := service.Checkpoint(context.Background(), request)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	assert.Empty(t, handler.checkpoints)
+	_, err = os.Stat(directory)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestFilesystemCheckpointPreflightReportsOnlySettledRejection(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	handler.filesystem = true
+	service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	const id = "sbox-fs-preflight"
+	storeRunningSandbox(t, service, id, "runsc")
+	directory := t.TempDir()
+	marker := filepath.Join(directory, "existing")
+	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0600))
+	request := &runtime.CheckpointRequest{ID: id, TimeoutSeconds: 5, FilesystemDir: directory}
+
+	stream := &startFailureStream{}
+	ctx := grpc.NewContextWithServerTransportStream(t.Context(), stream)
+	_, err := service.Checkpoint(ctx, request)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, []string{"true"}, stream.trailers.Get("sandboxd-source-running"))
+	assert.FileExists(t, marker)
+	assert.Empty(t, handler.checkpoints)
+
+	service.checkpointing = map[string]string{id: filepath.Join(t.TempDir(), "active")}
+	stream = &startFailureStream{}
+	ctx = grpc.NewContextWithServerTransportStream(t.Context(), stream)
+	_, err = service.Checkpoint(ctx, request)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Empty(t, stream.trailers.Get("sandboxd-source-running"))
+}
+
+func TestFilesystemCheckpointPreservesUncertainOutput(t *testing.T) {
+	handler := newCheckpointTestHandler()
+	handler.filesystem = true
+	service := newTestService(t, map[string]svc.Handler{"runsc": handler})
+	storeRunningSandbox(t, service, "sbox-fs-uncertain", "runsc")
+	directory := filepath.Join(t.TempDir(), "filesystem")
+	request := &runtime.CheckpointRequest{
+		ID: "sbox-fs-uncertain", TimeoutSeconds: 5, FilesystemDir: directory,
+	}
+	request.CheckpointDir = directory
+	_, err := service.Checkpoint(t.Context(), request)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Empty(t, handler.checkpoints)
+	request.CheckpointDir = ""
+
+	handler.checkpointFn = func(ctx context.Context, config svc.CheckpointConfig) error {
+		require.NoError(t, os.WriteFile(filepath.Join(config.Directory, "partial"), []byte("state unknown"), 0600))
+		return context.DeadlineExceeded
+	}
+	_, err = service.Checkpoint(t.Context(), request)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.FileExists(t, filepath.Join(directory, "partial"))
+	assert.Zero(t, handler.deleteCalls)
 }

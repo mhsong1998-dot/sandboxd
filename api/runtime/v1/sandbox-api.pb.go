@@ -1317,6 +1317,8 @@ type CheckpointInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// CheckpointDir is the caller-owned directory containing runtime artifacts.
 	CheckpointDir string `protobuf:"bytes,1,opt,name=checkpoint_dir,json=checkpointDir,proto3" json:"checkpoint_dir,omitempty"`
+	// FilesystemDir selects a cold start with a saved writable filesystem.
+	FilesystemDir string `protobuf:"bytes,2,opt,name=filesystem_dir,json=filesystemDir,proto3" json:"filesystem_dir,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1354,6 +1356,13 @@ func (*CheckpointInfo) Descriptor() ([]byte, []int) {
 func (x *CheckpointInfo) GetCheckpointDir() string {
 	if x != nil {
 		return x.CheckpointDir
+	}
+	return ""
+}
+
+func (x *CheckpointInfo) GetFilesystemDir() string {
+	if x != nil {
+		return x.FilesystemDir
 	}
 	return ""
 }
@@ -1714,7 +1723,10 @@ type CheckpointRequest struct {
 	// or SoftDirty. Empty (the default) leaves the automatic tier selection to
 	// the runtime. Firecracker maps the values onto its snapshot types;
 	// runtimes without incremental checkpoints ignore the field.
-	SnapshotType  string `protobuf:"bytes,6,opt,name=snapshot_type,json=snapshotType,proto3" json:"snapshot_type,omitempty"`
+	SnapshotType string `protobuf:"bytes,6,opt,name=snapshot_type,json=snapshotType,proto3" json:"snapshot_type,omitempty"`
+	// FilesystemDir selects a filesystem-only capture. The other directory,
+	// compression and snapshot type must be unset.
+	FilesystemDir string `protobuf:"bytes,7,opt,name=filesystem_dir,json=filesystemDir,proto3" json:"filesystem_dir,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1787,6 +1799,13 @@ func (x *CheckpointRequest) GetLeaveRunning() bool {
 func (x *CheckpointRequest) GetSnapshotType() string {
 	if x != nil {
 		return x.SnapshotType
+	}
+	return ""
+}
+
+func (x *CheckpointRequest) GetFilesystemDir() string {
+	if x != nil {
+		return x.FilesystemDir
 	}
 	return ""
 }
@@ -2875,8 +2894,10 @@ type RuntimeInfo struct {
 	CheckpointHandoffPath string `protobuf:"bytes,3,opt,name=checkpoint_handoff_path,json=checkpointHandoffPath,proto3" json:"checkpoint_handoff_path,omitempty"`
 	// RestoreEnvPath exposes the target OCI process environment after restore.
 	RestoreEnvPath string `protobuf:"bytes,4,opt,name=restore_env_path,json=restoreEnvPath,proto3" json:"restore_env_path,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// SupportsFilesystemCheckpoint covers capture and cold start.
+	SupportsFilesystemCheckpoint bool `protobuf:"varint,8,opt,name=supports_filesystem_checkpoint,json=supportsFilesystemCheckpoint,proto3" json:"supports_filesystem_checkpoint,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *RuntimeInfo) Reset() {
@@ -2935,6 +2956,13 @@ func (x *RuntimeInfo) GetRestoreEnvPath() string {
 		return x.RestoreEnvPath
 	}
 	return ""
+}
+
+func (x *RuntimeInfo) GetSupportsFilesystemCheckpoint() bool {
+	if x != nil {
+		return x.SupportsFilesystemCheckpoint
+	}
+	return false
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -3118,9 +3146,10 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\rXpuAllocation\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x1d\n" +
 	"\n" +
-	"device_ids\x18\x02 \x03(\rR\tdeviceIds\"7\n" +
+	"device_ids\x18\x02 \x03(\rR\tdeviceIds\"^\n" +
 	"\x0eCheckpointInfo\x12%\n" +
-	"\x0echeckpoint_dir\x18\x01 \x01(\tR\rcheckpointDir\"\xad\n" +
+	"\x0echeckpoint_dir\x18\x01 \x01(\tR\rcheckpointDir\x12%\n" +
+	"\x0efilesystem_dir\x18\x02 \x01(\tR\rfilesystemDir\"\xad\n" +
 	"\n" +
 	"\fStartRequest\x12\x1d\n" +
 	"\n" +
@@ -3167,14 +3196,15 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x0e\n" +
 	"\x02id\x18\x03 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
-	"sandbox_ip\x18\x04 \x01(\tR\tsandboxIp\"\xd9\x01\n" +
+	"sandbox_ip\x18\x04 \x01(\tR\tsandboxIp\"\x80\x02\n" +
 	"\x11CheckpointRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
 	"\x0echeckpoint_dir\x18\x02 \x01(\tR\rcheckpointDir\x12'\n" +
 	"\x0ftimeout_seconds\x18\x03 \x01(\rR\x0etimeoutSeconds\x12\x1a\n" +
 	"\bcompress\x18\x04 \x01(\bR\bcompress\x12#\n" +
 	"\rleave_running\x18\x05 \x01(\bR\fleaveRunning\x12#\n" +
-	"\rsnapshot_type\x18\x06 \x01(\tR\fsnapshotType\"\x14\n" +
+	"\rsnapshot_type\x18\x06 \x01(\tR\fsnapshotType\x12%\n" +
+	"\x0efilesystem_dir\x18\a \x01(\tR\rfilesystemDir\"\x14\n" +
 	"\x12CheckpointResponse\"9\n" +
 	"\rDeleteRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
@@ -3274,12 +3304,13 @@ const file_api_runtime_v1_sandbox_api_proto_rawDesc = "" +
 	"\x16memory_max_usage_bytes\x18\x04 \x01(\x04R\x13memoryMaxUsageBytes\x12\"\n" +
 	"\rcpu_kernel_ns\x18\x05 \x01(\x04R\vcpuKernelNs\x12\x1e\n" +
 	"\vcpu_user_ns\x18\x06 \x01(\x04R\tcpuUserNs\"\x1e\n" +
-	"\x1cListAvailableRuntimesRequest\"\xff\x01\n" +
+	"\x1cListAvailableRuntimesRequest\"\xc5\x02\n" +
 	"\vRuntimeInfo\x12#\n" +
 	"\rruntime_class\x18\x01 \x01(\tR\fruntimeClass\x12>\n" +
 	"\x1bsupports_checkpoint_restore\x18\x02 \x01(\bR\x19supportsCheckpointRestore\x126\n" +
 	"\x17checkpoint_handoff_path\x18\x03 \x01(\tR\x15checkpointHandoffPath\x12(\n" +
-	"\x10restore_env_path\x18\x04 \x01(\tR\x0erestoreEnvPathJ\x04\b\x05\x10\x06R#supports_read_only_oci_image_mounts\"}\n" +
+	"\x10restore_env_path\x18\x04 \x01(\tR\x0erestoreEnvPath\x12D\n" +
+	"\x1esupports_filesystem_checkpoint\x18\b \x01(\bR\x1csupportsFilesystemCheckpointJ\x04\b\x05\x10\x06R#supports_read_only_oci_image_mounts\"}\n" +
 	"\x1dListAvailableRuntimesResponse\x12'\n" +
 	"\x0fruntime_classes\x18\x01 \x03(\tR\x0eruntimeClasses\x123\n" +
 	"\bruntimes\x18\x02 \x03(\v2\x17.runtime.v1.RuntimeInfoR\bruntimes\"1\n" +

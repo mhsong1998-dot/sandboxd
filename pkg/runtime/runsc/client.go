@@ -36,6 +36,7 @@ const (
 	contMgrRootContainerStart = "containerManager.StartRoot"
 	contMgrRestore            = "containerManager.Restore"
 	contMgrWait               = "containerManager.Wait"
+	contMgrWaitFSRestore      = "containerManager.WaitFSRestore"
 )
 
 type controlRPC interface {
@@ -72,11 +73,12 @@ type Options struct {
 }
 
 type StartArgs struct {
-	ID          string
-	BundleDir   string
-	UserStdout  string
-	UserStderr  string
-	RootOverlay string
+	ID            string
+	BundleDir     string
+	UserStdout    string
+	UserStderr    string
+	RootOverlay   string
+	FilesystemDir string
 	// SeededRootfs makes the bundle-relative managed seed annotation resolvable.
 	SeededRootfs bool
 	// FilestoreAdoptDir is per-restore state, never a persistent global option.
@@ -118,6 +120,9 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 	}
 	if err := validateExtraArgs(c.Options.ExtraArgs); err != nil {
 		return err
+	}
+	if args.FilesystemDir != "" && (args.SeededRootfs || args.FilestoreAdoptDir != "") {
+		return errors.New("filesystem restore requires a fresh filestore without initial rootfs tar")
 	}
 	if args.SeededRootfs {
 		var err error
@@ -178,6 +183,9 @@ func (c *Client) Create(ctx context.Context, args StartArgs) error {
 		)
 	}
 	cmdArgs = append(cmdArgs, "create")
+	if args.FilesystemDir != "" {
+		cmdArgs = append(cmdArgs, "--fs-restore-image-path="+args.FilesystemDir)
+	}
 	cmdArgs = append(cmdArgs,
 		"--bundle", args.BundleDir,
 		args.ID,
@@ -430,6 +438,12 @@ func (c *Client) Start(ctx context.Context, args StartArgs) error {
 	}
 	if err := callContextWithTimeout(ctx, conn, contMgrRootContainerStart, &args.ID, nil, 30*time.Second); err != nil {
 		return fmt.Errorf("start root container %s: %w", args.ID, err)
+	}
+	if args.FilesystemDir != "" {
+		waitArgs := struct{ CID string }{CID: args.ID}
+		if err := callContextWithTimeout(ctx, conn, contMgrWaitFSRestore, &waitArgs, nil, 30*time.Second); err != nil {
+			return fmt.Errorf("wait for filesystem restore of %s: %w", args.ID, err)
+		}
 	}
 	if err := c.markStateRunning(args.ID); err != nil {
 		return fmt.Errorf("mark runsc state running for %s: %w", args.ID, err)

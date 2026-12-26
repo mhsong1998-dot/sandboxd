@@ -29,6 +29,8 @@ import (
 	"github.com/inclusionAI/sandboxd/internal/util"
 	"github.com/inclusionAI/sandboxd/pkg/imagemanager/imageconfig"
 	svc "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -54,10 +56,11 @@ type sandboxHostsPolicy struct {
 	runtime       string
 	rootReadonly  bool
 	checkpointDir string
+	filesystem    bool
 }
 
-func (h *sandboxService) validateRestoreTarget(runtimeName, id, checkpointDir string) error {
-	if runtimeName != config.RuntimeNameRunsc || checkpointDir == "" {
+func (h *sandboxService) validateRestoreTarget(runtimeName, id, checkpointDir string, filesystem bool) error {
+	if checkpointDir == "" || (!filesystem && runtimeName != config.RuntimeNameRunsc) {
 		return nil
 	}
 	target, err := util.JoinWithinRoot(h.config.RootDir, "containers", id)
@@ -138,8 +141,17 @@ func selectManagedHostsState(policy sandboxHostsPolicy, ownsHosts bool) (*svc.Ma
 	}
 	if policy.checkpointDir != "" {
 		state, err := svc.ReadManagedHostsState(policy.checkpointDir)
-		if err != nil || state == nil {
-			return state, err
+		if err != nil {
+			return nil, err
+		}
+		if state == nil {
+			if policy.filesystem {
+				return nil, status.Error(codes.DataLoss, "filesystem checkpoint lacks managed hosts metadata")
+			}
+			return nil, nil
+		}
+		if policy.filesystem && state.Layout == svc.HostsLayoutPrivateRootfs {
+			return nil, status.Error(codes.DataLoss, "filesystem checkpoint contains an unmaterialized hosts layout")
 		}
 		if err := svc.ValidateManagedHostsCompatibility(state, policy.runtime, policy.rootReadonly, ownsHosts); err != nil {
 			return nil, err
@@ -203,7 +215,8 @@ func (h *sandboxService) prepareSandboxFiles(
 		return nil, fmt.Errorf("prepare managed hosts layout: %w", err)
 	}
 	privateHosts := prepared.managedHosts != nil && prepared.managedHosts.Layout == svc.HostsLayoutPrivateRootfs
-	if privateHosts && hostsPolicy.checkpointDir != "" {
+	materializedHosts := prepared.managedHosts != nil && prepared.managedHosts.Layout == svc.HostsLayoutMaterializedRootfs
+	if materializedHosts || (privateHosts && hostsPolicy.checkpointDir != "") {
 		// Saved filesystem state owns existence and content, including deletion.
 		needsHosts = false
 	}

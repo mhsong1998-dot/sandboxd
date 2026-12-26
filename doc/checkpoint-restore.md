@@ -53,7 +53,8 @@ runtime again when they execute.
 | Field | Meaning |
 | --- | --- |
 | `id` | ID of the running source sandbox |
-| `checkpoint_dir` | Absolute local directory for the checkpoint artifact |
+| `checkpoint_dir` | Absolute local directory for a full runtime checkpoint |
+| `filesystem_dir` | Absolute local directory for a filesystem-only checkpoint |
 | `timeout_seconds` | Maximum time sandboxd waits for checkpoint completion |
 | `compress` | Ask the runtime to compress the checkpoint image |
 | `leave_running` | Keep the source running after a successful checkpoint |
@@ -72,6 +73,18 @@ The directory is the artifact boundary. Its contents are opaque and specific
 to the runtime that created them.
 
 Runsc uses buffered checkpoint writes by default. On nodes whose checkpoint filesystem supports direct I/O, set `checkpoint_direct_io = true` under `[plugin.runtime.runsc]`. For uncompressed checkpoints (`compress=false`), sandboxd then passes `--direct` to `runsc checkpoint` so the memory pages file bypasses the host page cache. This limits dirty-page buildup while sandbox memory is still resident. Compressed checkpoints always use the regular compressed writer.
+
+## Filesystem-only checkpoint candidate
+
+Use `RuntimeInfo.supports_filesystem_checkpoint` to discover a candidate runtime. In both Checkpoint and Start's `checkpoint_info`, supply exactly one of `checkpoint_dir` and `filesystem_dir`. A filesystem capture requires default compression and snapshot type. Checkpoint writes the existing sandbox's private writable root to an exclusive output directory. With `leave_running=true` the source resumes before success. With `leave_running=false` the runtime stops the source after the files and directory entries have been synchronized. Apply the normal sandboxd removal barrier after a stop. The barrier applies regardless of `checkpoint_sync.sync_output`.
+
+A Start with `checkpoint_info.filesystem_dir` cold-starts the declared command and mounts using private writable storage on a compatible Linux AMD64 node. Give the target the same immutable EROFS lower and a matching runtime build. External mount contents stay with their backing storage, tmpfs starts empty, and process state and connections are discarded. Runsc saves the native root filesystem files and the managed hosts sidecar, starts with a new filestore, and waits for the filesystem load. Root-backed hosts modifications and deletions are retained without regenerating the seed. Firecracker uses a paired guest agent to freeze the private ext4 mount and separates the writable device before thaw. Its filesystem manifest records the overlay size, digest and guest stack. The target receives a verified private copy. Use hardware KVM and platform-managed file injection for this path.
+
+After a Firecracker full restore, filesystem capture requires the requested or default disk size to match the restored writable layer.
+
+After a capture failure, `sandboxd-source-running=true` establishes that the operation has ended and the source was left running or was resumed. Callers still verify source readiness. An uncertain failure retains the output directory for reconciliation. A directory alone provides no proof of completion or runtime state.
+
+The filesystem-only code is undergoing Linux component and runtime qualification. Product exposure requires paired backend and Firecracker guest artifacts and real capture, cold start and failure-recovery evidence for both runtimes.
 
 ## Runsc filestore checkpoints
 

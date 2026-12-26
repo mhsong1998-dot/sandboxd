@@ -52,6 +52,7 @@ type Handler struct {
 	runsc     runscClient
 	ociLoader runtimecore.OciLoader
 
+	filesystemCheckpoint   bool
 	rootfsOverlayTmpfsSize string
 	filestoreDir           string
 	sandboxRoot            string
@@ -98,18 +99,20 @@ func NewHandler(cfg config.Config, bin string, loader runtimecore.OciLoader) (*H
 		return nil, fmt.Errorf("initialize EROFS loop manager: %w", err)
 	}
 
+	client := NewClientWithOptions(bin, runscRoot, Options{
+		ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
+		Platform:           platform,
+		FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
+		OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
+		DebugLogPath:       runscLogPath,
+		IgnoreCgroups:      cfg.DisableCgroup,
+		CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
+		BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
+		ReflinkFilestores:  checkpointMode == "reflink",
+	})
 	return &Handler{
-		runsc: NewClientWithOptions(bin, runscRoot, Options{
-			ExtraArgs:          cfg.RuntimeConfig.Runsc.ExtraArgs,
-			Platform:           platform,
-			FilestoreDir:       cfg.RuntimeConfig.FilestoreDir,
-			OverlayTmpfsSize:   cfg.RuntimeConfig.OverlayTmpfsSize,
-			DebugLogPath:       runscLogPath,
-			IgnoreCgroups:      cfg.DisableCgroup,
-			CheckpointDirectIO: cfg.RuntimeConfig.Runsc.CheckpointDirectIO,
-			BackgroundRestore:  cfg.RuntimeConfig.Runsc.BackgroundRestore,
-			ReflinkFilestores:  checkpointMode == "reflink",
-		}),
+		runsc:                  client,
+		filesystemCheckpoint:   client.supportsFilesystemCheckpoint(),
 		ociLoader:              loader,
 		rootfsOverlayTmpfsSize: cfg.RuntimeConfig.OverlayTmpfsSize,
 		filestoreDir:           cfg.RuntimeConfig.FilestoreDir,
@@ -126,6 +129,7 @@ func (r *Handler) CheckpointRestoreCapabilities() runtimecore.CheckpointRestoreC
 	return runtimecore.CheckpointRestoreCapabilities{
 		CheckpointHandoffPath: checkpointHandoffPath,
 		RestoreEnvPath:        restoreEnvPath,
+		FilesystemCheckpoint:  r.supportsFilesystemCheckpoint(),
 	}
 }
 
@@ -133,6 +137,11 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 	traceID, _ := trace.GetContextID(ctx)
 	if config.Network == nil {
 		return fmt.Errorf("network is required")
+	}
+	if config.FilesystemDir != "" {
+		if err := r.validateFilesystemStart(config); err != nil {
+			return err
+		}
 	}
 	config, managedFilestores, err := r.prepareFileBackedTmpfs(config)
 	if err != nil {
@@ -159,6 +168,11 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 			retErr = errors.Join(retErr, removeManagedHostsFiles(bundlePath), cleanupHostsMetadataMount(bundlePath))
 		}
 	}()
+	if config.FilesystemDir != "" {
+		if err := validateFilesystemRoot(ociSpec); err != nil {
+			return err
+		}
+	}
 	managedHosts, err := r.prepareFreshManagedHosts(bundlePath, ociSpec, config)
 	if err != nil {
 		return fmt.Errorf("prepare managed hosts: %w", err)
@@ -171,6 +185,9 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 		config.SpecUpdates.RequiresHostWritableRootfs
 	var cleanupNVProxyRootfs func() error
 	if requiresHostWritableRootfs || !mountTargetsReady {
+		if config.FilesystemDir != "" {
+			return fmt.Errorf("filesystem restore requires the direct runsc EROFS root")
+		}
 		cleanupNVProxyRootfs, err = prepareRunscPrivateRootfsWithMounter(
 			bundlePath,
 			ociSpec,
@@ -195,6 +212,7 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 		UserStdout:        config.Stdout,
 		UserStderr:        config.Stderr,
 		RootOverlay:       rootOverlay,
+		FilesystemDir:     config.FilesystemDir,
 		SeededRootfs:      privateManagedHosts(managedHosts),
 		Network: NetworkConfig{
 			Interface:   config.Network.Interface,
@@ -223,6 +241,9 @@ func (r *Handler) Start(ctx context.Context, config runtimecore.StartConfig) (re
 }
 
 func (r *Handler) Checkpoint(ctx context.Context, config runtimecore.CheckpointConfig) error {
+	if config.Filesystem {
+		return r.checkpointFilesystem(ctx, config)
+	}
 	bundle, err := util.JoinWithinRoot(r.sandboxRoot, config.ID)
 	if err != nil {
 		return err
